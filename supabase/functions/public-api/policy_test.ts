@@ -1,0 +1,65 @@
+import {
+  canViewProfile,
+  isUuid,
+  ownsPublicStorageUrl,
+  resolveUploadSpec,
+  safeUploadName,
+} from "./policy.ts";
+
+function assertEqual(actual: unknown, expected: unknown) {
+  if (actual !== expected) throw new Error(`Expected ${String(expected)}, received ${String(actual)}`);
+}
+
+function assert(condition: boolean, message: string) {
+  if (!condition) throw new Error(message);
+}
+
+Deno.test("upload policies accept supported chat images and enforce the file cap", () => {
+  const valid = resolveUploadSpec("chat-image", "image/jpeg", 1024);
+  assertEqual(valid?.bucket, "chat-media");
+  assertEqual(valid?.scope, "write:messages");
+  assertEqual(resolveUploadSpec("chat-image", "image/jpeg", 50 * 1024 * 1024 + 1), null);
+  assertEqual(resolveUploadSpec("chat-image", "text/html", 1024), null);
+});
+
+Deno.test("story and profile uploads stay in their designated public buckets", () => {
+  assertEqual(resolveUploadSpec("story-video", "video/mp4", 2048)?.bucket, "stories");
+  assertEqual(resolveUploadSpec("profile-avatar", "image/webp", 2048)?.bucket, "avatars");
+  assertEqual(resolveUploadSpec("profile-avatar", "image/gif", 2048), null);
+  assertEqual(resolveUploadSpec("unknown", "image/jpeg", 10), null);
+});
+
+Deno.test("private profiles are visible only to the owner or a follower", () => {
+  assertEqual(canViewProfile(false, null, "owner", false), false);
+  assertEqual(canViewProfile(false, "owner", "owner", false), true);
+  assertEqual(canViewProfile(false, "follower", "owner", true), true);
+  assertEqual(canViewProfile(true, null, "owner", false), true);
+});
+
+Deno.test("media URLs must belong to the authenticated user's folder", () => {
+  const base = "https://project.example";
+  assert(ownsPublicStorageUrl(
+    "https://project.example/storage/v1/object/public/chat-media/user-1/chat-audio/a.mp3",
+    base,
+    "chat-media",
+    "user-1",
+  ), "the owner's upload should be accepted");
+  assertEqual(ownsPublicStorageUrl(
+    "https://project.example/storage/v1/object/public/chat-media/user-2/chat-audio/a.mp3",
+    base,
+    "chat-media",
+    "user-1",
+  ), false);
+  assertEqual(ownsPublicStorageUrl(
+    "https://attacker.example/storage/v1/object/public/chat-media/user-1/a.mp3",
+    base,
+    "chat-media",
+    "user-1",
+  ), false);
+});
+
+Deno.test("profile fields and conversation identifiers receive strict validation", () => {
+  assertEqual(isUuid("875c4b46-b89f-4d7f-9f2d-c2a46217d56a"), true);
+  assertEqual(isUuid("875c4b46-b89f-4d7f-9f2d-not-a-uuid"), false);
+  assertEqual(safeUploadName("../../photo one.png"), "photo_one.png");
+});
