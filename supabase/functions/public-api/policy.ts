@@ -59,6 +59,12 @@ export const uploadRules = {
     maxBytes: 20 * 1024 * 1024,
     mimeTypes: ["audio/mpeg", "audio/mp4", "audio/wav", "audio/ogg", "audio/webm", "audio/aac", "audio/x-m4a"],
   },
+  "comment-image": {
+    bucket: "chat-media",
+    scope: "write:comments",
+    maxBytes: 20 * 1024 * 1024,
+    mimeTypes: ["image/jpeg", "image/png", "image/webp", "image/gif"],
+  },
   "profile-avatar": {
     bucket: "avatars",
     scope: "write:profile",
@@ -70,7 +76,7 @@ export const uploadRules = {
 export type UploadPurpose = keyof typeof uploadRules;
 
 export function resolveUploadSpec(purpose: unknown, contentType: unknown, fileSize: unknown) {
-  if (typeof purpose !== "string" || !(purpose in uploadRules)) return null;
+  if (typeof purpose !== "string" || !Object.prototype.hasOwnProperty.call(uploadRules, purpose)) return null;
   if (typeof contentType !== "string") return null;
 
   const key = purpose as UploadPurpose;
@@ -82,6 +88,68 @@ export function resolveUploadSpec(purpose: unknown, contentType: unknown, fileSi
   if (!Number.isSafeInteger(size) || size <= 0 || size > rule.maxBytes) return null;
 
   return { ...rule, contentType: type, fileSize: size };
+}
+
+export type MediaKind = "text" | "image" | "video" | "audio";
+
+function mediaKindFromMime(value: unknown): Exclude<MediaKind, "text"> | null {
+  if (typeof value !== "string") return null;
+  const mime = value.split(";")[0].trim().toLowerCase();
+  if (mime.startsWith("image/")) return "image";
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+  return null;
+}
+
+function mediaKindFromUrl(value: unknown): Exclude<MediaKind, "text"> | null {
+  if (typeof value !== "string") return null;
+  try {
+    const path = new URL(value).pathname.toLowerCase();
+    const extension = path.slice(path.lastIndexOf(".") + 1);
+    if (["jpg", "jpeg", "png", "webp", "gif", "avif"].includes(extension)) return "image";
+    if (["mp4", "webm", "mov", "m4v"].includes(extension)) return "video";
+    if (["mp3", "m4a", "wav", "ogg", "aac", "opus"].includes(extension)) return "audio";
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function resolveMessageType(requested: unknown, contentType: unknown, mediaUrl: unknown): MediaKind | null {
+  if (typeof requested === "string") {
+    const value = requested.trim().toLowerCase();
+    if (value === "text" || value === "image" || value === "video" || value === "audio") return value;
+    if (value === "photo") return "image";
+    const requestedMimeKind = mediaKindFromMime(value);
+    if (requestedMimeKind) return requestedMimeKind;
+  }
+  const inferred = mediaKindFromMime(contentType) || mediaKindFromUrl(mediaUrl);
+  if (inferred) return inferred;
+  return mediaUrl ? null : "text";
+}
+
+export function resolveStoryMediaType(requested: unknown, contentType: unknown, mediaUrl: unknown): Exclude<MediaKind, "text"> | null {
+  if (typeof requested === "string") {
+    const value = requested.trim().toLowerCase();
+    if (value === "image" || value === "video" || value === "audio") return value;
+    const requestedMimeKind = mediaKindFromMime(value);
+    if (requestedMimeKind) return requestedMimeKind;
+  }
+  return mediaKindFromMime(contentType) || mediaKindFromUrl(mediaUrl);
+}
+
+export function hasCommentPayload(content: unknown, mediaUrl: unknown, audioUrl: unknown): boolean {
+  return (typeof content === "string" && content.trim().length > 0) ||
+    (typeof mediaUrl === "string" && mediaUrl.trim().length > 0) ||
+    (typeof audioUrl === "string" && audioUrl.trim().length > 0);
+}
+
+export function hasApiScope(scopes: unknown, required: string): boolean {
+  if (!Array.isArray(scopes)) return false;
+  if (scopes.includes(required)) return true;
+  // Existing API keys use write:messages for comment creation; keep them working while
+  // new keys can use the more specific write:comments permission.
+  return required === "write:comments" && scopes.includes("write:messages");
 }
 
 export function isUuid(value: unknown): value is string {
