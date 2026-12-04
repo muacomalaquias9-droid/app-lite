@@ -1,4 +1,5 @@
 # Current work
+- [ ] Finish the public API media/profile/chat routes without weakening session, ownership, or privacy checks.
 - [ ] Fix REST API media flows: chat photo/video/audio, Story media fields, and comment photo/audio upload and persistence; validate against the live database schema.
 - [ ] Add targeted regression tests and update only the related API usage notes; deploy and verify the affected paths.
 - [ ] Extend the REST API for authenticated direct/group chat media, Stories, comment audio, and profile updates.
