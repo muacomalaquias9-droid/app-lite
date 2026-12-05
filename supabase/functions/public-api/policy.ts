@@ -47,12 +47,6 @@ export const uploadRules = {
     maxBytes: 50 * 1024 * 1024,
     mimeTypes: ["video/mp4", "video/webm", "video/quicktime"],
   },
-  "story-audio": {
-    bucket: "stories",
-    scope: "write:stories",
-    maxBytes: 50 * 1024 * 1024,
-    mimeTypes: ["audio/mpeg", "audio/mp4", "audio/wav", "audio/ogg", "audio/webm", "audio/aac", "audio/x-m4a"],
-  },
   "comment-audio": {
     bucket: "chat-media",
     scope: "write:comments",
@@ -116,26 +110,35 @@ function mediaKindFromUrl(value: unknown): Exclude<MediaKind, "text"> | null {
 }
 
 export function resolveMessageType(requested: unknown, contentType: unknown, mediaUrl: unknown): MediaKind | null {
+  const inferred = mediaKindFromMime(contentType) || mediaKindFromUrl(mediaUrl);
   if (typeof requested === "string") {
     const value = requested.trim().toLowerCase();
-    if (value === "text" || value === "image" || value === "video" || value === "audio") return value;
-    if (value === "photo") return "image";
+    if (value === "photo") return inferred && inferred !== "image" ? null : "image";
+    if (value === "image" || value === "video" || value === "audio") {
+      return inferred && inferred !== value ? null : value;
+    }
+    if (value === "text" || value === "media") {
+      if (mediaUrl) return inferred;
+      return value === "text" ? "text" : null;
+    }
     const requestedMimeKind = mediaKindFromMime(value);
-    if (requestedMimeKind) return requestedMimeKind;
+    if (requestedMimeKind) return inferred && inferred !== requestedMimeKind ? null : requestedMimeKind;
   }
-  const inferred = mediaKindFromMime(contentType) || mediaKindFromUrl(mediaUrl);
   if (inferred) return inferred;
   return mediaUrl ? null : "text";
 }
 
 export function resolveStoryMediaType(requested: unknown, contentType: unknown, mediaUrl: unknown): Exclude<MediaKind, "text"> | null {
+  const inferred = mediaKindFromMime(contentType) || mediaKindFromUrl(mediaUrl);
   if (typeof requested === "string") {
     const value = requested.trim().toLowerCase();
-    if (value === "image" || value === "video" || value === "audio") return value;
+    if (value === "image" || value === "video") return inferred && inferred !== value ? null : value;
     const requestedMimeKind = mediaKindFromMime(value);
-    if (requestedMimeKind) return requestedMimeKind;
+    if (requestedMimeKind === "image" || requestedMimeKind === "video") {
+      return inferred && inferred !== requestedMimeKind ? null : requestedMimeKind;
+    }
   }
-  return mediaKindFromMime(contentType) || mediaKindFromUrl(mediaUrl);
+  return inferred === "image" || inferred === "video" ? inferred : null;
 }
 
 export function hasCommentPayload(content: unknown, mediaUrl: unknown, audioUrl: unknown): boolean {
@@ -147,9 +150,8 @@ export function hasCommentPayload(content: unknown, mediaUrl: unknown, audioUrl:
 export function hasApiScope(scopes: unknown, required: string): boolean {
   if (!Array.isArray(scopes)) return false;
   if (scopes.includes(required)) return true;
-  // Existing API keys use write:messages for comment creation; keep them working while
-  // new keys can use the more specific write:comments permission.
-  return required === "write:comments" && scopes.includes("write:messages");
+  // Existing app keys predate dedicated comment/group upload scopes.
+  return (required === "write:comments" || required === "write:groups") && scopes.includes("write:messages");
 }
 
 export function isUuid(value: unknown): value is string {

@@ -1,7 +1,11 @@
 import {
   canViewProfile,
+  hasApiScope,
+  hasCommentPayload,
   isUuid,
   ownsPublicStorageUrl,
+  resolveMessageType,
+  resolveStoryMediaType,
   resolveUploadSpec,
   safeUploadName,
 } from "./policy.ts";
@@ -24,6 +28,7 @@ Deno.test("upload policies accept supported chat images and enforce the file cap
 
 Deno.test("story and profile uploads stay in their designated public buckets", () => {
   assertEqual(resolveUploadSpec("story-video", "video/mp4", 2048)?.bucket, "stories");
+  assertEqual(resolveUploadSpec("story-audio", "audio/mpeg", 2048), null);
   assertEqual(resolveUploadSpec("profile-avatar", "image/webp", 2048)?.bucket, "avatars");
   assertEqual(resolveUploadSpec("profile-avatar", "image/gif", 2048), null);
   assertEqual(resolveUploadSpec("unknown", "image/jpeg", 10), null);
@@ -62,4 +67,26 @@ Deno.test("profile fields and conversation identifiers receive strict validation
   assertEqual(isUuid("875c4b46-b89f-4d7f-9f2d-c2a46217d56a"), true);
   assertEqual(isUuid("875c4b46-b89f-4d7f-9f2d-not-a-uuid"), false);
   assertEqual(safeUploadName("../../photo one.png"), "photo_one.png");
+});
+
+Deno.test("chat API uses database message types and infers media aliases", () => {
+  assertEqual(resolveMessageType("media", "video/mp4", "https://cdn.example/clip.mp4"), "video");
+  assertEqual(resolveMessageType("photo", "image/jpeg", "https://cdn.example/photo.jpg"), "image");
+  assertEqual(resolveMessageType("media", null, "https://cdn.example/voice.mp3"), "audio");
+  assertEqual(resolveMessageType("text", null, null), "text");
+  assertEqual(resolveMessageType("image", "video/mp4", "https://cdn.example/clip.mp4"), null);
+});
+
+Deno.test("Stories accept only database-supported image and video types", () => {
+  assertEqual(resolveStoryMediaType(null, "image/jpeg", null), "image");
+  assertEqual(resolveStoryMediaType("video", "video/mp4", null), "video");
+  assertEqual(resolveStoryMediaType("audio", "audio/mpeg", null), null);
+});
+
+Deno.test("comments accept media-only payloads and existing keys keep comment/group access", () => {
+  assertEqual(hasCommentPayload("", "https://cdn.example/photo.jpg", null), true);
+  assertEqual(hasCommentPayload("", null, "https://cdn.example/audio.mp3"), true);
+  assertEqual(hasCommentPayload("  ", null, null), false);
+  assertEqual(hasApiScope(["write:messages"], "write:comments"), true);
+  assertEqual(hasApiScope(["write:messages"], "write:groups"), true);
 });

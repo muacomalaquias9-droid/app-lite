@@ -26,6 +26,16 @@
 //         GET    /v1/stories, POST /v1/stories, DELETE /v1/stories/:id
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
+import {
+  hasApiScope,
+  hasCommentPayload,
+  isUuid,
+  ownsPublicStorageUrl,
+  resolveMessageType,
+  resolveStoryMediaType,
+  resolveUploadSpec,
+  safeUploadName,
+} from "./policy.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -48,6 +58,12 @@ function json(body: unknown, status = 200) {
 async function sha256(input: string): Promise<string> {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
   return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function absoluteStorageUrl(value: string): string {
+  if (/^https?:\/\//i.test(value)) return value;
+  if (value.startsWith("/storage/v1/")) return `${SUPABASE_URL}${value}`;
+  return `${SUPABASE_URL}/storage/v1${value.startsWith("/") ? value : `/${value}`}`;
 }
 
 Deno.serve(async (req) => {
@@ -81,7 +97,11 @@ Deno.serve(async (req) => {
   // and writes work with just the public key + user's Bearer token, so mobile apps
   // (Dart/Flutter, React Native, native iOS/Android) can sign users in without
   // shipping the secret in the binary.
-  const needsSecret = path.startsWith("/v1/messages") && req.method === "GET";
+  const needsSecret = req.method === "GET" && (
+    path.startsWith("/v1/messages") ||
+    path.startsWith("/v1/group-messages") ||
+    (path.startsWith("/v1/groups/") && path.endsWith("/messages"))
+  );
   if (needsSecret) {
     if (!secret) return json({ error: "Missing X-API-Secret header" }, 401);
     const hash = await sha256(secret);
@@ -112,7 +132,7 @@ Deno.serve(async (req) => {
   };
 
   const requireScope = async (scope: string) => {
-    if (Array.isArray(keyRow.scopes) && keyRow.scopes.includes(scope)) return null;
+    if (hasApiScope(keyRow.scopes, scope)) return null;
     await logRequest(403, `Missing scope: ${scope}`);
     return json({ error: "API key missing permission", required_scope: scope }, 403);
   };
@@ -233,6 +253,47 @@ Deno.serve(async (req) => {
     if (seg[0] !== "v1") {
       await logRequest(404, "Unknown path");
       return json({ error: "Not found", hint: "Use /v1/<resource>" }, 404);
+    }
+
+    // --- SIGNED STORAGE UPLOAD ---
+    if ((seg[1] === "uploads" && seg[2] === "sign") || (seg[1] === "media" && seg[2] === "upload-url")) {
+      if (req.method !== "POST") {
+        await logRequest(405);
+        return json({ error: "Method not allowed" }, 405);
+      }
+      const { user, response } = await requireUser();
+      if (response) return response;
+      const body = await req.json();
+      const purpose = body.purpose;
+      const contentType = body.content_type ?? body.mime_type;
+      const fileSize = body.file_size ?? body.size;
+      const spec = resolveUploadSpec(purpose, contentType, fileSize);
+      if (!spec) {
+        await logRequest(400, "Unsupported upload purpose, content type, or file size");
+        return json({ error: "Unsupported upload purpose, content type, or file size" }, 400);
+      }
+      const scopeError = await requireScope(spec.scope);
+      if (scopeError) return scopeError;
+      const originalName = body.file_name ?? body.filename ?? "upload";
+      const pathName = `${crypto.randomUUID()}-${safeUploadName(originalName)}`;
+      const storagePath = `${user.id}/${purpose}/${pathName}`;
+      const { data: signedUpload, error: signedError } = await admin.storage
+        .from(spec.bucket)
+        .createSignedUploadUrl(storagePath, { upsert: false });
+      if (signedError) throw signedError;
+      const uploadUrl = absoluteStorageUrl(signedUpload.signedUrl);
+      const publicUrl = admin.storage.from(spec.bucket).getPublicUrl(storagePath).data.publicUrl;
+      await logRequest(201);
+      return json({
+        bucket: spec.bucket,
+        path: storagePath,
+        token: signedUpload.token,
+        upload_url: uploadUrl,
+        upload_method: "POST",
+        content_type: spec.contentType,
+        media_url: publicUrl,
+        expires_in_seconds: 7200,
+      }, 201);
     }
 
     // --- REALTIME INFO ---
