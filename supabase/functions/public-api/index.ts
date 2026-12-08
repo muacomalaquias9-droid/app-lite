@@ -30,6 +30,7 @@ import {
   hasApiScope,
   hasCommentPayload,
   isUuid,
+  ownsPublicStorageUploadUrl,
   ownsPublicStorageUrl,
   resolveMessageType,
   resolveStoryMediaType,
@@ -154,6 +155,64 @@ Deno.serve(async (req) => {
       return { user: null as any, response: json({ error: "Authorization Bearer <session_jwt> required" }, 401) };
     }
     return { user: u, response: null };
+  };
+
+  const normalizeMessageInput = (body: any, ownerId: string, purposePrefix: "chat" | "group") => {
+    const content = body.content ?? "";
+    if (typeof content !== "string") return { error: "content must be a string" } as const;
+
+    const rawMediaUrl = body.media_url ?? body.mediaUrl ?? body.image_url ?? body.video_url ?? null;
+    if (rawMediaUrl !== null && typeof rawMediaUrl !== "string") return { error: "media_url must be a string" } as const;
+    const mediaUrl = typeof rawMediaUrl === "string" && rawMediaUrl.trim() ? rawMediaUrl.trim() : null;
+    const requestedType = body.message_type ?? body.media_type ?? body.type ??
+      (body.image_url ? "image" : body.video_url ? "video" : undefined);
+    const messageType = resolveMessageType(
+      requestedType,
+      body.content_type ?? body.mime_type ?? body.contentType,
+      mediaUrl,
+    );
+    if (!messageType) return { error: "message_type must be text, image, video, or audio and match its media" } as const;
+    if (messageType === "text" && !content.trim()) return { error: "content or media_url required" } as const;
+    if (messageType !== "text" && !mediaUrl) return { error: "media_url required for media messages" } as const;
+    if (mediaUrl && !ownsPublicStorageUploadUrl(
+      mediaUrl,
+      SUPABASE_URL,
+      "chat-media",
+      ownerId,
+      `${purposePrefix}-${messageType}`,
+    )) return { error: "media_url must be a completed upload from this account" } as const;
+
+    let duration: number | null = null;
+    if (body.duration !== undefined && body.duration !== null && body.duration !== "") {
+      const numericDuration = Number(body.duration);
+      if (!Number.isFinite(numericDuration) || numericDuration < 0 || numericDuration > 2147483647) {
+        return { error: "duration must be a non-negative number" } as const;
+      }
+      duration = Math.round(numericDuration);
+    }
+
+    return {
+      error: null,
+      content,
+      mediaUrl,
+      messageType,
+      duration: messageType === "audio" || messageType === "video" ? duration : null,
+    } as const;
+  };
+
+  const getGroupAccess = async (groupId: string, userId: string) => {
+    const [groupResult, memberResult] = await Promise.all([
+      admin.from("groups").select("id, created_by, all_members_can_send").eq("id", groupId).maybeSingle(),
+      admin.from("group_members").select("user_id, is_admin").eq("group_id", groupId).eq("user_id", userId).maybeSingle(),
+    ]);
+    if (groupResult.error) throw groupResult.error;
+    if (memberResult.error) throw memberResult.error;
+    const group = groupResult.data;
+    const member = memberResult.data;
+    const isCreator = group?.created_by === userId;
+    const canRead = Boolean(group && (member || isCreator));
+    const canSend = canRead && (group?.all_members_can_send !== false || member?.is_admin === true || isCreator);
+    return { canRead, canSend };
   };
 
 
@@ -404,19 +463,39 @@ Deno.serve(async (req) => {
     // --- COMMENTS ---
     if (seg[1] === "comments") {
       if (req.method === "POST") {
-        const scopeError = await requireScope("write:messages");
+        const scopeError = await requireScope("write:comments");
         if (scopeError) return scopeError;
         const { user, response } = await requireUser();
         if (response) return response;
         const body = await req.json();
-        if (!body.post_id || !body.content) {
-          await logRequest(400);
-          return json({ error: "post_id and content required" }, 400);
+        const content = body.content ?? "";
+        const rawMediaUrl = body.media_url ?? body.image_url ?? null;
+        const rawAudioUrl = body.audio_url ?? null;
+        if (!isUuid(body.post_id) || (content !== "" && typeof content !== "string") ||
+          (rawMediaUrl !== null && typeof rawMediaUrl !== "string") ||
+          (rawAudioUrl !== null && typeof rawAudioUrl !== "string") ||
+          (body.parent_comment_id && !isUuid(body.parent_comment_id)) ||
+          !hasCommentPayload(content, rawMediaUrl, rawAudioUrl)) {
+          await logRequest(400, "post_id and comment text or supported media required");
+          return json({ error: "post_id and comment text, media_url, or audio_url required" }, 400);
+        }
+        const mediaUrl = typeof rawMediaUrl === "string" && rawMediaUrl.trim() ? rawMediaUrl.trim() : null;
+        const audioUrl = typeof rawAudioUrl === "string" && rawAudioUrl.trim() ? rawAudioUrl.trim() : null;
+        if (mediaUrl && !ownsPublicStorageUploadUrl(mediaUrl, SUPABASE_URL, "chat-media", user.id, "comment-image")) {
+          await logRequest(400, "Comment image is not an owned comment-image upload");
+          return json({ error: "media_url must be a completed comment-image upload from this account" }, 400);
+        }
+        if (audioUrl && !ownsPublicStorageUploadUrl(audioUrl, SUPABASE_URL, "chat-media", user.id, "comment-audio")) {
+          await logRequest(400, "Comment audio is not an owned comment-audio upload");
+          return json({ error: "audio_url must be a completed comment-audio upload from this account" }, 400);
         }
         const { data, error } = await admin.from("comments").insert({
           user_id: user.id,
           post_id: body.post_id,
-          content: body.content,
+          content,
+          media_url: mediaUrl,
+          audio_url: audioUrl,
+          parent_comment_id: body.parent_comment_id || null,
         }).select().single();
         if (error) throw error;
         await logRequest(201);
@@ -489,29 +568,98 @@ Deno.serve(async (req) => {
     // --- MESSAGES (sensitive: requires secret) ---
     if (seg[1] === "messages") {
       if (req.method === "POST") {
+        const scopeError = await requireScope("write:messages");
+        if (scopeError) return scopeError;
         const { user, response } = await requireUser();
         if (response) return response;
         const body = await req.json();
-        if (!body.receiver_id || (!body.content && !body.media_url)) { await logRequest(400); return json({ error: "receiver_id and content or media_url required" }, 400); }
+        if (!isUuid(body.receiver_id)) {
+          await logRequest(400, "receiver_id must be a UUID");
+          return json({ error: "receiver_id must be a valid user ID" }, 400);
+        }
+        const normalized = normalizeMessageInput(body, user.id, "chat");
+        if (normalized.error) {
+          await logRequest(400, normalized.error);
+          return json({ error: normalized.error }, 400);
+        }
         const { data, error } = await admin.from("messages").insert({
           sender_id: user.id,
           receiver_id: body.receiver_id,
-          content: body.content || "",
-          media_url: body.media_url || null,
-          message_type: body.message_type || (body.media_url ? "media" : "text"),
-          duration: body.duration || null,
-          view_once: body.view_once || false,
+          content: normalized.content,
+          media_url: normalized.mediaUrl,
+          message_type: normalized.messageType,
+          duration: normalized.duration,
+          view_once: body.view_once === true,
         }).select().single();
         if (error) throw error;
         await logRequest(201);
         return json({ data }, 201);
       }
+      if (req.method !== "GET") { await logRequest(405); return json({ error: "Method not allowed" }, 405); }
+      const { user, response } = await requireUser();
+      if (response) return response;
       const userId = url.searchParams.get("user_id");
-      if (!userId) { await logRequest(400); return json({ error: "user_id required" }, 400); }
-      const { data, error } = await admin.from("messages").select("*").or(`sender_id.eq.${userId},receiver_id.eq.${userId}`).order("created_at", { ascending: false }).limit(200);
+      if (userId && userId !== user.id) {
+        await logRequest(403, "Message reads are restricted to the authenticated user");
+        return json({ error: "You can only read your own conversations" }, 403);
+      }
+      const { data, error } = await admin.from("messages").select("*").or(`sender_id.eq.${user.id},receiver_id.eq.${user.id}`).order("created_at", { ascending: false }).limit(200);
       if (error) throw error;
       await logRequest(200);
       return json({ data, count: data?.length || 0 });
+    }
+
+    // --- GROUP MESSAGES (secret for reads, session + membership for all access) ---
+    if (seg[1] === "group-messages" || (seg[1] === "groups" && seg[3] === "messages")) {
+      const isGroupThread = seg[1] === "groups";
+      const body = req.method === "POST" ? await req.json() : null;
+      const groupId = isGroupThread ? seg[2] : (url.searchParams.get("group_id") || body?.group_id);
+      if (!isUuid(groupId)) {
+        await logRequest(400, "group_id must be a UUID");
+        return json({ error: "group_id must be a valid group ID" }, 400);
+      }
+      const { user, response } = await requireUser();
+      if (response) return response;
+      const access = await getGroupAccess(groupId, user.id);
+      if (req.method === "GET") {
+        if (!access.canRead) {
+          await logRequest(403, "User is not a member of this group");
+          return json({ error: "You must be a group member to read these messages" }, 403);
+        }
+        const rawLimit = Number(url.searchParams.get("limit") || 200);
+        const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 200) : 200;
+        const { data, error } = await admin.from("group_messages").select("*, profiles(first_name, avatar_url)")
+          .eq("group_id", groupId).order("created_at", { ascending: true }).limit(limit);
+        if (error) throw error;
+        await logRequest(200);
+        return json({ data, count: data?.length || 0 });
+      }
+      if (req.method === "POST") {
+        const scopeError = await requireScope("write:groups");
+        if (scopeError) return scopeError;
+        if (!access.canSend) {
+          await logRequest(403, "User is not allowed to send in this group");
+          return json({ error: "You are not allowed to send messages in this group" }, 403);
+        }
+        const normalized = normalizeMessageInput(body, user.id, "group");
+        if (normalized.error) {
+          await logRequest(400, normalized.error);
+          return json({ error: normalized.error }, 400);
+        }
+        const { data, error } = await admin.from("group_messages").insert({
+          group_id: groupId,
+          sender_id: user.id,
+          content: normalized.content,
+          media_url: normalized.mediaUrl,
+          message_type: normalized.messageType,
+          duration: normalized.duration,
+        }).select().single();
+        if (error) throw error;
+        await logRequest(201);
+        return json({ data }, 201);
+      }
+      await logRequest(405);
+      return json({ error: "Method not allowed" }, 405);
     }
 
     // --- PAYMENTS (PliqPay reference/entity) ---
@@ -613,11 +761,29 @@ Deno.serve(async (req) => {
         const { user, response } = await requireUser();
         if (response) return response;
         const body = await req.json();
-        if (!body.media_url || !body.media_type) { await logRequest(400); return json({ error: "media_url and media_type required" }, 400); }
+        const rawMediaUrl = body.media_url ?? body.mediaUrl ?? body.image_url ?? body.video_url ?? null;
+        if (typeof rawMediaUrl !== "string" || !rawMediaUrl.trim()) {
+          await logRequest(400, "media_url required");
+          return json({ error: "media_url required; upload the file first using /v1/uploads/sign" }, 400);
+        }
+        const mediaUrl = rawMediaUrl.trim();
+        const mediaType = resolveStoryMediaType(
+          body.media_type ?? body.mediaType ?? body.type ?? (body.image_url ? "image" : body.video_url ? "video" : undefined),
+          body.content_type ?? body.mime_type ?? body.contentType,
+          mediaUrl,
+        );
+        if (!mediaType) {
+          await logRequest(400, "Story media must be image or video");
+          return json({ error: "media_type must be image or video and match the uploaded file" }, 400);
+        }
+        if (!ownsPublicStorageUploadUrl(mediaUrl, SUPABASE_URL, "stories", user.id, `story-${mediaType}`)) {
+          await logRequest(400, "Story media is not an owned upload for its media type");
+          return json({ error: "media_url must be a completed story upload from this account" }, 400);
+        }
         const { data, error } = await admin.from("stories").insert({
           user_id: user.id,
-          media_url: body.media_url,
-          media_type: body.media_type,
+          media_url: mediaUrl,
+          media_type: mediaType,
           music_name: body.music_name || null,
           music_artist: body.music_artist || null,
           custom_music_url: body.custom_music_url || null,

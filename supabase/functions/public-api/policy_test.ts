@@ -3,6 +3,7 @@ import {
   hasApiScope,
   hasCommentPayload,
   isUuid,
+  ownsPublicStorageUploadUrl,
   ownsPublicStorageUrl,
   resolveMessageType,
   resolveStoryMediaType,
@@ -63,6 +64,24 @@ Deno.test("media URLs must belong to the authenticated user's folder", () => {
   ), false);
 });
 
+Deno.test("media URLs must match the signed upload purpose", () => {
+  const base = "https://project.example";
+  assertEqual(ownsPublicStorageUploadUrl(
+    "https://project.example/storage/v1/object/public/chat-media/user-1/chat-image/a.jpg",
+    base,
+    "chat-media",
+    "user-1",
+    "chat-image",
+  ), true);
+  assertEqual(ownsPublicStorageUploadUrl(
+    "https://project.example/storage/v1/object/public/chat-media/user-1/chat-image/a.jpg",
+    base,
+    "chat-media",
+    "user-1",
+    "chat-audio",
+  ), false);
+});
+
 Deno.test("profile fields and conversation identifiers receive strict validation", () => {
   assertEqual(isUuid("875c4b46-b89f-4d7f-9f2d-c2a46217d56a"), true);
   assertEqual(isUuid("875c4b46-b89f-4d7f-9f2d-not-a-uuid"), false);
@@ -80,6 +99,8 @@ Deno.test("chat API uses database message types and infers media aliases", () =>
 Deno.test("Stories accept only database-supported image and video types", () => {
   assertEqual(resolveStoryMediaType(null, "image/jpeg", null), "image");
   assertEqual(resolveStoryMediaType("video", "video/mp4", null), "video");
+  assertEqual(resolveStoryMediaType(null, null, "https://cdn.example/story.jpg"), "image");
+  assertEqual(resolveStoryMediaType("photo", "image/jpeg", null), "image");
   assertEqual(resolveStoryMediaType("audio", "audio/mpeg", null), null);
 });
 

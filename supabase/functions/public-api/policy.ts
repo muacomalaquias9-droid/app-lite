@@ -132,7 +132,8 @@ export function resolveStoryMediaType(requested: unknown, contentType: unknown, 
   const inferred = mediaKindFromMime(contentType) || mediaKindFromUrl(mediaUrl);
   if (typeof requested === "string") {
     const value = requested.trim().toLowerCase();
-    if (value === "image" || value === "video") return inferred && inferred !== value ? null : value;
+    const alias = value === "photo" ? "image" : value;
+    if (alias === "image" || alias === "video") return inferred && inferred !== alias ? null : alias;
     const requestedMimeKind = mediaKindFromMime(value);
     if (requestedMimeKind === "image" || requestedMimeKind === "video") {
       return inferred && inferred !== requestedMimeKind ? null : requestedMimeKind;
@@ -189,6 +190,25 @@ export function ownsPublicStorageUrl(
     const basePath = base.pathname.replace(/\/$/, "");
     const prefix = `${basePath}/storage/v1/object/public/${bucket}/${ownerId}/`;
     return path.startsWith(prefix) && path.length > prefix.length;
+  } catch {
+    return false;
+  }
+}
+
+export function ownsPublicStorageUploadUrl(
+  value: unknown,
+  supabaseUrl: string,
+  bucket: string,
+  ownerId: string,
+  purpose: string,
+): boolean {
+  if (!ownsPublicStorageUrl(value, supabaseUrl, bucket, ownerId)) return false;
+  try {
+    const url = new URL(value as string);
+    const base = new URL(supabaseUrl);
+    const basePath = base.pathname.replace(/\/$/, "");
+    const expectedPrefix = `${basePath}/storage/v1/object/public/${bucket}/${ownerId}/${purpose}/`;
+    return decodeURIComponent(url.pathname).startsWith(expectedPrefix);
   } catch {
     return false;
   }
